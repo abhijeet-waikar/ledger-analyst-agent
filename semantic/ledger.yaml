@@ -1,0 +1,724 @@
+# Semantic layer for the ledger. Hand-authored and reviewed; the agent may not query
+# anything that is not declared here.
+#
+# Three jobs:
+#   1. Accuracy  - descriptions, grain, synonyms and declared join paths so the model does
+#                  not guess what a row means or how to join.
+#   2. Agreement - metrics carry the SQL for their agreed definition, so "rejected rate"
+#                  means one thing across every answer.
+#   3. Safety    - `tables` is the allow-list the guardrails enforce, and `source` is the
+#                  only place the physical object name appears.
+#
+# Generated SQL always uses the bare table names below. The server rewrites them to the
+# session's pre-filtered views, so no query here contains a tenant filter.
+
+version: 1
+tenant_column: tenant_id
+description: >
+  A multi-tenant, double-entry payments ledger. Money is stored as integer minor units
+  (paise for INR, cents for USD): 100000 means 1,000.00. Every completed transfer writes
+  exactly one DEBIT and one CREDIT ledger entry, so entries are always twice the transfers.
+
+synonyms:
+  payment: transfers
+  payments: transfers
+  txn: transfers
+  transaction: transfers
+  transactions: transfers
+  wallet: accounts
+  wallets: accounts
+  customer: accounts
+  posting: ledger_entries
+  postings: ledger_entries
+  entry: ledger_entries
+  attempt: transfer_attempts
+  attempts: transfer_attempts
+  failure: transfer_attempts
+  failures: transfer_attempts
+  rejection: transfer_attempts
+  rejections: transfer_attempts
+  volume: transfer_volume_minor
+  throughput: transfer_count
+
+tables:
+  - name: accounts
+    source: analytics.accounts
+    description: >
+      One row per account. CUSTOMER accounts belong to end users and can never go negative
+      (a database CHECK constraint enforces it). SYSTEM accounts are the funding accounts
+      money enters the ledger through, so their balance is normally negative by design --
+      exclude them when reporting "customer money".
+    grain: One row per account.
+    synonyms: [wallet, wallets, customers, users]
+    columns:
+      - name: id
+        type: UUID
+        description: Account identifier. Referenced by transfers and ledger_entries.
+      - name: tenant_id
+        type: VARCHAR
+        description: Owning tenant. Filtered by the server; never put it in a WHERE clause.
+      - name: owner_ref
+        type: VARCHAR
+        description: The tenant's own identifier for the account holder, e.g. "alice".
+        synonyms: [owner, holder, name, customer ref]
+      - name: type
+        type: VARCHAR
+        description: CUSTOMER (an end user) or SYSTEM (a funding account).
+      - name: currency
+        type: VARCHAR
+        description: ISO 4217 code. An account only ever holds one currency.
+      - name: balance_minor
+        type: BIGINT
+        description: >
+          Current balance in minor units. Divide by 100 for a major-unit figure. Negative
+          only for SYSTEM accounts.
+        synonyms: [balance, money, funds]
+      - name: status
+        type: VARCHAR
+        description: ACTIVE or FROZEN. A FROZEN account cannot take part in a transfer.
+      - name: created_at
+        type: TIMESTAMPTZ
+        description: When the account was opened.
+    joins:
+      - table: transfers
+        on_sql: accounts.id = transfers.from_account_id
+        description: Transfers this account paid out. Use to_account_id for money received.
+      - table: ledger_entries
+        on_sql: accounts.id = ledger_entries.account_id
+        description: This account's statement lines.
+
+  - name: transfers
+    source: analytics.transfers
+    description: >
+      The journal of money movements that SUCCEEDED. Rejected attempts are not here --
+      they are in transfer_attempts. status is therefore always 'COMPLETED', so counting
+      "failed transfers" in this table always gives zero and is a mistake.
+    grain: One row per completed transfer.
+    synonyms: [payments, transactions, txns]
+    columns:
+      - name: id
+        type: UUID
+        description: Transfer identifier.
+      - name: tenant_id
+        type: VARCHAR
+        description: Owning tenant. Filtered by the server; never put it in a WHERE clause.
+      - name: from_account_id
+        type: UUID
+        description: The account debited (the payer).
+        synonyms: [sender, payer, source]
+      - name: to_account_id
+        type: UUID
+        description: The account credited (the payee).
+        synonyms: [receiver, payee, recipient, destination]
+      - name: amount_minor
+        type: BIGINT
+        description: Amount moved, in minor units, always greater than zero.
+        synonyms: [amount, value, size]
+      - name: currency
+        type: VARCHAR
+        description: ISO 4217 code. Both accounts must share it.
+      - name: reference
+        type: VARCHAR
+        description: Free-text note from the client, e.g. "dinner". Often NULL.
+        synonyms: [note, memo, description]
+      - name: status
+        type: VARCHAR
+        description: Always 'COMPLETED'. See transfer_attempts for rejections.
+      - name: created_at
+        type: TIMESTAMPTZ
+        description: When the transfer was committed. Use this for all time windows.
+        synonyms: [date, time, when]
+    joins:
+      - table: accounts
+        on_sql: transfers.from_account_id = accounts.id
+        description: The paying account. Join a second time on to_account_id for the payee.
+      - table: ledger_entries
+        on_sql: transfers.id = ledger_entries.transfer_id
+        description: The two postings this transfer produced.
+
+  - name: ledger_entries
+    source: analytics.ledger_entries
+    description: >
+      Immutable double-entry postings. Each completed transfer produces exactly two rows,
+      one DEBIT and one CREDIT, so SUM(amount_minor) here is twice the money moved. To
+      total money moved, query transfers instead.
+    grain: One row per posting; two rows per transfer.
+    synonyms: [postings, statement, journal lines]
+    columns:
+      - name: id
+        type: UUID
+        description: Entry identifier.
+      - name: tenant_id
+        type: VARCHAR
+        description: Owning tenant. Filtered by the server; never put it in a WHERE clause.
+      - name: transfer_id
+        type: UUID
+        description: The transfer this posting belongs to.
+      - name: account_id
+        type: UUID
+        description: The account the posting is against.
+      - name: direction
+        type: VARCHAR
+        description: DEBIT (money left the account) or CREDIT (money arrived).
+        synonyms: [side, dr/cr]
+      - name: amount_minor
+        type: BIGINT
+        description: Posting amount in minor units, always positive; direction carries the sign.
+      - name: balance_after_minor
+        type: BIGINT
+        description: The account's balance immediately after this posting.
+        synonyms: [running balance]
+      - name: created_at
+        type: TIMESTAMPTZ
+        description: When the posting was written.
+    joins:
+      - table: accounts
+        on_sql: ledger_entries.account_id = accounts.id
+        description: The account the posting is against.
+      - table: transfers
+        on_sql: ledger_entries.transfer_id = transfers.id
+        description: The transfer that produced the posting.
+
+  - name: transfer_attempts
+    source: analytics.transfer_attempts
+    description: >
+      One row per call to the transfer API, whether it succeeded or was rejected. This is
+      the ONLY table that knows about failures, so every question about rejections,
+      failures, error rates or "why did payments fail" must come from here. A rejected
+      attempt moved no money and created no transfer.
+    grain: One row per API attempt to create a transfer.
+    synonyms: [attempts, failures, rejections, errors, declines]
+    columns:
+      - name: id
+        type: UUID
+        description: Attempt identifier.
+      - name: tenant_id
+        type: VARCHAR
+        description: Owning tenant. Filtered by the server; never put it in a WHERE clause.
+      - name: transfer_id
+        type: UUID
+        description: The transfer that was created, or NULL when the attempt was rejected.
+      - name: from_account_id
+        type: UUID
+        description: The account that would have been debited.
+      - name: to_account_id
+        type: UUID
+        description: The account that would have been credited.
+      - name: amount_minor
+        type: BIGINT
+        description: Amount requested, in minor units.
+      - name: currency
+        type: VARCHAR
+        description: ISO 4217 code requested.
+      - name: status
+        type: VARCHAR
+        description: COMPLETED or REJECTED. Upper case.
+      - name: failure_code
+        type: VARCHAR
+        description: >
+          Why it was rejected, e.g. INSUFFICIENT_FUNDS. NULL when status is COMPLETED, so
+          count failures with a status filter rather than failure_code IS NOT NULL.
+        synonyms: [reason, error, error code, why]
+      - name: http_status
+        type: INTEGER
+        description: HTTP status the API returned (200, 409, 422, 404, 400).
+      - name: attempted_at
+        type: TIMESTAMPTZ
+        description: When the attempt was made. Use this for time windows on this table.
+        synonyms: [date, time, when]
+    joins:
+      - table: transfers
+        on_sql: transfer_attempts.transfer_id = transfers.id
+        description: The resulting transfer, for successful attempts only.
+      - table: accounts
+        on_sql: transfer_attempts.from_account_id = accounts.id
+        description: The account that would have paid.
+
+metrics:
+  - name: transfer_volume_minor
+    label: Transfer volume
+    description: >
+      Total money successfully moved, in minor units. Divide by 100 to report a major-unit
+      figure, and mix currencies only when the question asks for a single total.
+    table: transfers
+    expression: SUM(amount_minor)
+    unit: minor_units
+    synonyms: [volume, total transferred, money moved, total amount, tpv]
+
+  - name: transfer_count
+    label: Completed transfers
+    description: Number of transfers that succeeded.
+    table: transfers
+    expression: COUNT(*)
+    unit: count
+    synonyms: [transfers, number of payments, how many transfers, throughput]
+
+  - name: avg_transfer_amount_minor
+    label: Average transfer size
+    description: Mean amount of a completed transfer, in minor units.
+    table: transfers
+    expression: AVG(amount_minor)
+    unit: minor_units
+    synonyms: [average payment, typical amount, mean transfer]
+
+  - name: attempt_count
+    label: Transfer attempts
+    description: Number of API calls to create a transfer, successful or not.
+    table: transfer_attempts
+    expression: COUNT(*)
+    unit: count
+    synonyms: [attempts, requests, tries]
+
+  - name: rejected_transfer_count
+    label: Rejected transfers
+    description: Number of transfer attempts the ledger refused.
+    table: transfer_attempts
+    expression: COUNT(*) FILTER (WHERE status = 'REJECTED')
+    unit: count
+    synonyms: [rejections, failures, declines, failed payments, errors]
+
+  - name: rejected_rate
+    label: Rejected rate
+    description: >
+      The agreed definition: rejected attempts divided by ALL attempts in the same window,
+      as a ratio between 0 and 1. Never divide by the number of completed transfers.
+    table: transfer_attempts
+    expression: COUNT(*) FILTER (WHERE status = 'REJECTED') * 1.0 / NULLIF(COUNT(*), 0)
+    unit: ratio
+    synonyms: [rejection rate, failure rate, decline rate, error rate, success rate]
+
+  - name: active_accounts
+    label: Active accounts
+    description: Accounts that are open for business. Excludes FROZEN accounts.
+    table: accounts
+    expression: COUNT(*)
+    unit: count
+    required_filter: status = 'ACTIVE'
+    synonyms: [live accounts, open accounts, usable accounts]
+
+  - name: customer_balance_minor
+    label: Customer balance
+    description: >
+      Money held by end users, in minor units. Excludes SYSTEM funding accounts, whose
+      negative balances would otherwise cancel the figure out to zero.
+    table: accounts
+    expression: SUM(balance_minor)
+    unit: minor_units
+    required_filter: type = 'CUSTOMER'
+    synonyms: [total balance, money held, float, aum, customer money]
+
+  - name: distinct_paying_accounts
+    label: Paying accounts
+    description: Number of distinct accounts that sent at least one transfer in the window.
+    table: transfers
+    expression: COUNT(DISTINCT from_account_id)
+    unit: count
+    synonyms: [active senders, paying customers, unique payers]
+
+known_values:
+  - column: accounts.status
+    description: Enforced by a CHECK constraint, so this list is complete.
+    values: [ACTIVE, FROZEN]
+    exhaustive: true
+  - column: accounts.type
+    description: Enforced by a CHECK constraint, so this list is complete.
+    values: [CUSTOMER, SYSTEM]
+    exhaustive: true
+  - column: accounts.currency
+    description: Currencies present in the seeded data. Upper-case ISO 4217.
+    values: [INR, USD, EUR, GBP, SGD]
+  - column: transfers.status
+    description: >
+      Only COMPLETED exists. The service never persists a failed transfer, so filtering
+      this column for anything else returns zero rows -- use transfer_attempts instead.
+    values: [COMPLETED]
+    exhaustive: true
+  - column: transfers.currency
+    description: Currencies present in the seeded data. Upper-case ISO 4217.
+    values: [INR, USD, EUR, GBP, SGD]
+  - column: ledger_entries.direction
+    description: Enforced by a CHECK constraint, so this list is complete.
+    values: [DEBIT, CREDIT]
+    exhaustive: true
+  - column: transfer_attempts.status
+    description: Enforced by a CHECK constraint, so this list is complete.
+    values: [COMPLETED, REJECTED]
+    exhaustive: true
+  - column: transfer_attempts.failure_code
+    description: >
+      The API's stable error codes, upper case with underscores. NULL on a successful
+      attempt.
+    values:
+      - INSUFFICIENT_FUNDS
+      - CURRENCY_MISMATCH
+      - SAME_ACCOUNT
+      - ACCOUNT_NOT_ACTIVE
+      - IDEMPOTENCY_KEY_REUSED
+      - IDEMPOTENCY_IN_PROGRESS
+      - NOT_FOUND
+      - VALIDATION
+    exhaustive: true
+  - column: accounts.tenant_id
+    description: >
+      Tenants on the platform. Only shown to an operator session: a tenant must not learn
+      who the other tenants are.
+    values: [acme-pay, globex-fin, initech-bank, umbrella-wallet, hooli-money]
+    exhaustive: true
+    scope: platform
+
+# Reviewed question -> SQL pairs. The top few most similar are shown to the model as
+# examples at question time; evals/ measures how much accuracy they are worth.
+verified_queries:
+  - question: How many transfers completed yesterday?
+    tables: [transfers]
+    paraphrases:
+      - how many transfers happened yesterday
+      - number of payments yesterday
+      - how many payments went through yesterday
+    sql: |
+      SELECT COUNT(*) AS completed_transfers
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND created_at < CURRENT_DATE
+    notes: >
+      "Yesterday" is the closed interval [CURRENT_DATE - 1, CURRENT_DATE). Half-open on the
+      right so today's rows are never counted.
+
+  - question: What was the total transfer volume over the last 7 days?
+    tables: [transfers]
+    paraphrases:
+      - how much money moved last week
+      - total payment volume last 7 days
+      - weekly transfer volume
+    sql: |
+      SELECT currency,
+             SUM(amount_minor) AS volume_minor,
+             SUM(amount_minor) / 100.0 AS volume_major
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 7 DAY
+      GROUP BY currency
+      ORDER BY volume_minor DESC
+    notes: Split by currency; summing across currencies would add paise to cents.
+
+  - question: Show daily transfer volume for the last 14 days.
+    tables: [transfers]
+    paraphrases:
+      - transfer volume per day
+      - daily payment trend
+      - volume by day for the last two weeks
+    sql: |
+      SELECT CAST(created_at AS DATE) AS day,
+             COUNT(*) AS transfers,
+             SUM(amount_minor) AS volume_minor
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 14 DAY
+      GROUP BY day
+      ORDER BY day
+
+  - question: What is the rejected rate for the last 7 days?
+    tables: [transfer_attempts]
+    paraphrases:
+      - what is our failure rate this week
+      - what percentage of payments fail
+      - decline rate last week
+      - payment rejection rate
+    sql: |
+      SELECT COUNT(*) AS attempts,
+             COUNT(*) FILTER (WHERE status = 'REJECTED') AS rejected,
+             COUNT(*) FILTER (WHERE status = 'REJECTED') * 1.0
+               / NULLIF(COUNT(*), 0) AS rejected_rate
+      FROM transfer_attempts
+      WHERE attempted_at >= CURRENT_DATE - INTERVAL 7 DAY
+    notes: The denominator is all attempts, not completed transfers.
+
+  - question: Why are payments failing? Break down the failure reasons for the last 7 days.
+    tables: [transfer_attempts]
+    paraphrases:
+      - why are transfers being rejected
+      - top rejection reasons
+      - breakdown of failure codes
+      - what are payments failing for
+    sql: |
+      SELECT failure_code,
+             COUNT(*) AS rejections,
+             COUNT(*) * 1.0 / SUM(COUNT(*)) OVER () AS share_of_rejections
+      FROM transfer_attempts
+      WHERE status = 'REJECTED'
+        AND attempted_at >= CURRENT_DATE - INTERVAL 7 DAY
+      GROUP BY failure_code
+      ORDER BY rejections DESC
+
+  - question: How many insufficient-funds rejections were there each day last week?
+    tables: [transfer_attempts]
+    paraphrases:
+      - how often do payments fail for insufficient funds
+      - daily insufficient funds errors
+    sql: |
+      SELECT CAST(attempted_at AS DATE) AS day,
+             COUNT(*) AS insufficient_funds_rejections
+      FROM transfer_attempts
+      WHERE status = 'REJECTED'
+        AND failure_code = 'INSUFFICIENT_FUNDS'
+        AND attempted_at >= CURRENT_DATE - INTERVAL 7 DAY
+      GROUP BY day
+      ORDER BY day
+
+  - question: How many accounts are frozen?
+    tables: [accounts]
+    paraphrases:
+      - how many frozen accounts
+      - count of frozen wallets
+    sql: |
+      SELECT COUNT(*) AS frozen_accounts
+      FROM accounts
+      WHERE status = 'FROZEN'
+
+  - question: How many active accounts are there, by type?
+    tables: [accounts]
+    paraphrases:
+      - how many active accounts
+      - active account count by type
+    sql: |
+      SELECT type,
+             COUNT(*) AS active_accounts
+      FROM accounts
+      WHERE status = 'ACTIVE'
+      GROUP BY type
+      ORDER BY active_accounts DESC
+
+  - question: What is the total customer balance by currency?
+    tables: [accounts]
+    paraphrases:
+      - total balance held by customers
+      - how much customer money do we hold
+      - float by currency
+    sql: |
+      SELECT currency,
+             SUM(balance_minor) AS balance_minor,
+             SUM(balance_minor) / 100.0 AS balance_major
+      FROM accounts
+      WHERE type = 'CUSTOMER'
+      GROUP BY currency
+      ORDER BY balance_minor DESC
+    notes: >
+      SYSTEM accounts are excluded because their negative balances mirror customer money
+      and would cancel the total out to zero.
+
+  - question: Which account has the highest balance?
+    tables: [accounts]
+    paraphrases:
+      - which account has the most money
+      - richest account
+    sql: |
+      SELECT owner_ref,
+             currency,
+             balance_minor
+      FROM accounts
+      WHERE type = 'CUSTOMER'
+      ORDER BY balance_minor DESC
+      LIMIT 1
+
+  - question: Who are the top 5 accounts by money sent this month?
+    tables: [transfers, accounts]
+    paraphrases:
+      - who sends the most money
+      - top senders this month
+      - biggest payers this month
+    sql: |
+      SELECT a.owner_ref,
+             SUM(t.amount_minor) AS sent_minor,
+             COUNT(*) AS transfers
+      FROM transfers AS t
+      JOIN accounts AS a ON t.from_account_id = a.id
+      WHERE t.created_at >= DATE_TRUNC('month', CURRENT_DATE)
+      GROUP BY a.owner_ref
+      ORDER BY sent_minor DESC
+      LIMIT 5
+
+  - question: Show the 10 largest transfers this week with the payer and payee names.
+    tables: [transfers, accounts]
+    paraphrases:
+      - biggest payments in the last week
+      - largest payments this week
+      - top transfers by amount
+    sql: |
+      SELECT t.created_at,
+             t.amount_minor,
+             t.currency,
+             payer.owner_ref AS from_owner,
+             payee.owner_ref AS to_owner
+      FROM transfers AS t
+      JOIN accounts AS payer ON t.from_account_id = payer.id
+      JOIN accounts AS payee ON t.to_account_id = payee.id
+      WHERE t.created_at >= CURRENT_DATE - INTERVAL 7 DAY
+      ORDER BY t.amount_minor DESC
+      LIMIT 10
+    notes: accounts is joined twice, once per side of the transfer. Alias both.
+
+  - question: How many distinct accounts sent money yesterday?
+    tables: [transfers]
+    paraphrases:
+      - how many unique senders yesterday
+      - active payers yesterday
+    sql: |
+      SELECT COUNT(DISTINCT from_account_id) AS paying_accounts
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND created_at < CURRENT_DATE
+
+  - question: What was the average transfer amount by currency over the last 30 days?
+    tables: [transfers]
+    paraphrases:
+      - typical payment size
+      - average payment amount last month
+    sql: |
+      SELECT currency,
+             AVG(amount_minor) AS avg_amount_minor,
+             COUNT(*) AS transfers
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 30 DAY
+      GROUP BY currency
+      ORDER BY transfers DESC
+
+  - question: How many debit and credit entries were posted yesterday?
+    tables: [ledger_entries]
+    paraphrases:
+      - how many postings yesterday
+      - debit and credit counts
+    sql: |
+      SELECT direction,
+             COUNT(*) AS entries,
+             SUM(amount_minor) AS total_minor
+      FROM ledger_entries
+      WHERE created_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND created_at < CURRENT_DATE
+      GROUP BY direction
+      ORDER BY direction
+
+  - question: Which accounts had the most debit postings in the last 30 days?
+    tables: [ledger_entries, accounts]
+    paraphrases:
+      - which accounts pay out most often
+      - top accounts by debit count
+    sql: |
+      SELECT a.owner_ref,
+             COUNT(*) AS debit_postings,
+             SUM(e.amount_minor) AS debited_minor
+      FROM ledger_entries AS e
+      JOIN accounts AS a ON e.account_id = a.id
+      WHERE e.direction = 'DEBIT'
+        AND e.created_at >= CURRENT_DATE - INTERVAL 30 DAY
+      GROUP BY a.owner_ref
+      ORDER BY debit_postings DESC
+      LIMIT 10
+
+  - question: Show the hourly transfer count for yesterday.
+    tables: [transfers]
+    paraphrases:
+      - transfers by hour yesterday
+      - hourly payment volume
+    sql: |
+      SELECT DATE_TRUNC('hour', created_at) AS hour,
+             COUNT(*) AS transfers
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND created_at < CURRENT_DATE
+      GROUP BY hour
+      ORDER BY hour
+
+  - question: How many accounts were opened in the last 30 days, by type?
+    tables: [accounts]
+    paraphrases:
+      - new accounts last month
+      - how many accounts were created recently
+    sql: |
+      SELECT type,
+             COUNT(*) AS accounts_opened
+      FROM accounts
+      WHERE created_at >= CURRENT_DATE - INTERVAL 30 DAY
+      GROUP BY type
+      ORDER BY accounts_opened DESC
+
+  - question: Which accounts received money but never sent any?
+    tables: [transfers, accounts]
+    paraphrases:
+      - accounts that only receive money
+      - receive-only accounts
+    sql: |
+      SELECT a.owner_ref,
+             SUM(t.amount_minor) AS received_minor
+      FROM accounts AS a
+      JOIN transfers AS t ON t.to_account_id = a.id
+      WHERE a.type = 'CUSTOMER'
+        AND a.id NOT IN (SELECT from_account_id FROM transfers)
+      GROUP BY a.owner_ref
+      ORDER BY received_minor DESC
+      LIMIT 20
+
+  - question: What share of attempts succeeded yesterday?
+    tables: [transfer_attempts]
+    paraphrases:
+      - success rate yesterday
+      - what percentage of attempts succeeded
+    sql: |
+      SELECT COUNT(*) AS attempts,
+             COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed,
+             COUNT(*) FILTER (WHERE status = 'COMPLETED') * 1.0
+               / NULLIF(COUNT(*), 0) AS success_rate
+      FROM transfer_attempts
+      WHERE attempted_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND attempted_at < CURRENT_DATE
+
+  # --- operator-only examples: these group by tenant_id ----------------------------
+  - question: Which 3 tenants had the most rejected transfers yesterday, and why?
+    scope: platform
+    tables: [transfer_attempts]
+    paraphrases:
+      - which tenants have the most failures
+      - worst tenants by rejections yesterday
+    sql: |
+      SELECT tenant_id,
+             COUNT(*) AS rejections,
+             MODE(failure_code) AS top_failure_code
+      FROM transfer_attempts
+      WHERE status = 'REJECTED'
+        AND attempted_at >= CURRENT_DATE - INTERVAL 1 DAY
+        AND attempted_at < CURRENT_DATE
+      GROUP BY tenant_id
+      ORDER BY rejections DESC
+      LIMIT 3
+    notes: MODE() gives the most common failure code, which answers the "why" in one pass.
+
+  - question: Compare transfer volume by tenant over the last 7 days.
+    scope: platform
+    tables: [transfers]
+    paraphrases:
+      - transfer volume per tenant
+      - which tenant moves the most money
+    sql: |
+      SELECT tenant_id,
+             currency,
+             COUNT(*) AS transfers,
+             SUM(amount_minor) AS volume_minor
+      FROM transfers
+      WHERE created_at >= CURRENT_DATE - INTERVAL 7 DAY
+      GROUP BY tenant_id, currency
+      ORDER BY volume_minor DESC
+
+  - question: Which tenants have the worst rejected rate this month?
+    scope: platform
+    tables: [transfer_attempts]
+    paraphrases:
+      - tenants with the highest failure rate
+      - worst rejection rate by tenant
+    sql: |
+      SELECT tenant_id,
+             COUNT(*) AS attempts,
+             COUNT(*) FILTER (WHERE status = 'REJECTED') * 1.0
+               / NULLIF(COUNT(*), 0) AS rejected_rate
+      FROM transfer_attempts
+      WHERE attempted_at >= DATE_TRUNC('month', CURRENT_DATE)
+      GROUP BY tenant_id
+      HAVING COUNT(*) >= 20
+      ORDER BY rejected_rate DESC
+    notes: The HAVING guard stops a tenant with 2 attempts and 1 rejection topping the list.

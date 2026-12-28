@@ -1,0 +1,131 @@
+# CI runs everything that is free and deterministic, and nothing that spends money.
+#
+# The split is deliberate:
+#   - unit tests, lint and types run on every push, with no credentials of any kind;
+#   - integration tests run too, because Docker is available on GitHub runners and the
+#     tenant-isolation proofs are the tests most worth protecting from regression;
+#   - the live tests and the evals call a real model, so they are manual-dispatch only.
+#
+# A CI run that needed an API key would mean either committing a secret or having a red
+# build on every fork, and it would put a dollar cost on every push.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A new push supersedes an in-flight run on the same ref.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Belt and braces: even if a key leaked into the environment, the test suite must not
+  # reach a provider. Nothing in `make check` or `make test` calls one.
+  ANTHROPIC_API_KEY: ""
+  OPENAI_API_KEY: ""
+
+jobs:
+  check:
+    name: lint, types, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Formatting
+        run: uv run ruff format --check .
+
+      - name: Types
+        run: uv run mypy
+
+      - name: Unit tests
+        # Excludes integration (needs Docker) and live (needs money).
+        run: uv run pytest -m "not integration and not live" -q
+
+  integration:
+    name: integration tests (real Postgres)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The integration tests apply ledger-service's own migrations, so that repository
+      # has to be present as a sibling directory -- the same layout as local development.
+      # Without it the tests skip rather than fail, so this step is what makes them
+      # actually run in CI.
+      - name: Check out ledger-service as a sibling
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: ${{ github.repository_owner }}/ledger-service
+          path: ledger-service-sibling
+
+      - name: Place ledger-service where the tests expect it
+        run: |
+          if [ -d ledger-service-sibling ]; then
+            mkdir -p ../ledger-service
+            cp -R ledger-service-sibling/. ../ledger-service/
+            echo "ledger-service present: integration tests will run"
+          else
+            echo "ledger-service not available: integration tests will skip themselves"
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Integration tests
+        # Docker is already running on GitHub runners, so Testcontainers works as-is. The
+        # macOS socket fix in container_support.py is a no-op here.
+        run: uv run pytest -m "integration and not live" -q
+
+  evals:
+    name: evals (manual only, spends money)
+    runs-on: ubuntu-latest
+    # Never on a push. Run it from the Actions tab when you want measured numbers.
+    if: github.event_name == 'workflow_dispatch'
+    environment: evals
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run the evals
+        env:
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODEL: ${{ vars.MODEL }}
+          PRICE_INPUT_PER_MTOK: ${{ vars.PRICE_INPUT_PER_MTOK }}
+          PRICE_OUTPUT_PER_MTOK: ${{ vars.PRICE_OUTPUT_PER_MTOK }}
+        run: uv run python -m evals.run --arms full,bare --repeats 2 --yes
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: evals/report.md
