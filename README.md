@@ -1,5 +1,7 @@
 # ledger-analyst-agent
 
+[![CI](https://github.com/abhijeet-waikar/ledger-analyst-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/abhijeet-waikar/ledger-analyst-agent/actions/workflows/ci.yml)
+
 Ask a multi-tenant payments ledger questions in plain English, and get an answer you can
 check — with the SQL that produced it.
 
